@@ -73,7 +73,16 @@ static int kw(const char *what, uint64_t a, uint64_t v) { g_writes++; int e = fc
 // kernels with 39-bit and with 47-bit pointers). A constant offset that is wrong for a kernel then ends a run with
 // a message instead of a read of a wild address, which would panic.
 static uint64_t g_task;
-static int kp_ok(uint64_t p) { return p && !(p & 7) && ((p >> 40) & 0xffff) == ((g_task >> 40) & 0xffff); }
+static int kp_ok(uint64_t p) {
+    if (!p || (p & 7)) return 0;
+    if ((g_task >> 40) == 0xffffff) {
+        // 39-bit classic kernel VA: bit 38 must be set for the kernel half.
+        // The old top-16 comparison accepted every 0xffffff... address,
+        // including non-canonical SMR leftovers such as 0xffffffa8... .
+        return (p & 0x4000000000ull) != 0;
+    }
+    return ((p >> 40) & 0xffff) == ((g_task >> 40) & 0xffff);
+}
 // A kalloc array pointer (is_table) keeps its size in its low bits and its kind in one address bit, the one below
 // the sign bits: bit 46 on kernels with 47-bit addresses, bit 38 with 39-bit ones. Bit set: an element of a zone,
 // size class in the low 5 bits. Bit clear: whole pages, page count in the low 14 bits, and the bit belongs back in.
@@ -87,7 +96,7 @@ static uint64_t port_of(mach_port_name_t name) {
     uint64_t space = fc_strip(k64(g_task + O->i_task_space)), own[2] = {0};
     // the space must name this task as its owner (is_task follows is_table)
     if (!kp_ok(space) || kr(space + O->i_space_table, own, 16) || ((fc_strip(own[1]) ^ g_task) & 0x00ffffffffffffffull)) { L(@"[INJ] task+0x%x is not this task's port space (0x%llx, owner 0x%llx)", O->i_task_space, space, own[1]); return 0; }
-    for (int i = 0; i < 4; i++) { uint64_t t0 = k64(space + O->i_space_table), tb = tbl_decode(t0); if (!kp_ok(tb)) { L(@"[INJ] port table pointer 0x%llx", t0); return 0; }
+    for (int i = 0; i < 4; i++) { uint64_t t0 = k64(space + O->i_space_table), tb = tbl_decode(t0); if (!kp_ok(tb)) { L(@"[INJ] port table pointer raw=0x%llx decoded=0x%llx", t0, tb); return 0; }
         uint64_t e = k64(tb + 24ull * (name >> 8)), t1 = k64(space + O->i_space_table); if (t0 == t1) return kp_ok(fc_strip(e)) ? fc_strip(e) : 0; }
     return 0;
 }
