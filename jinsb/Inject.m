@@ -278,7 +278,12 @@ static int swap_ports(uint64_t tro, uint32_t mask, mach_port_t port, uint32_t be
     int lowest = 0x4000;
     for (int at = 0x4000 - 0x200; !e && at >= 0 && !slot; at -= 0x200) { if (kr(ks + at, pg + at, 0x200)) break; lowest = at;
         for (int o = lowest + 0x18; o + 0x48 <= 0x4000; o += 8) { uint64_t *q = (uint64_t *)(pg + o);
-            if (q[0] == D_tro && q[2] == mask && q[7] == g_D && q[8] == H && q[-3] == H) slot = ks + o; } }
+            // A18 (iPhone17,1 / 24A446) compiles thread_set_exception_ports with
+            // the helper thread pointer spilled at q[-2]; older targets have
+            // it at q[-3]. Both frames otherwise carry the same saved
+            // thread_ro / mask / dummy-thread layout.
+            if (q[0] == D_tro && q[2] == mask && q[7] == g_D && q[8] == H &&
+                (q[-3] == H || q[-2] == H)) slot = ks + o; } }
     if (!e && !slot) {      // diagnostic: every place on the stack that holds the dummy's thread_ro, with its neighbours
         for (int o = lowest + 0x50; o + 0x68 <= 0x4000; o += 8) { uint64_t *q = (uint64_t *)(pg + o); if (q[0] != D_tro) continue;
             NSMutableString *m2 = [NSMutableString string]; for (int k = -10; k <= 12; k++) [m2 appendFormat:@" %d:%@", k, q[k] == D_tro ? @"TRO" : q[k] == g_D ? @"D" : q[k] == H ? @"H" : q[k] == mask ? @"MASK" : q[k] == g_O ? @"O" : [NSString stringWithFormat:@"%llx", q[k]]];
