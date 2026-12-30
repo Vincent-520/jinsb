@@ -256,7 +256,9 @@ static void *swap_helper(void *p) { swap_arg *a = p; while (!a->go) usleep(1000)
     if (a->go > 0) a->kr = thread_set_exception_ports(g_dport, a->mask, a->port, a->behavior, ARM_THREAD_STATE64); a->done = 1; return NULL; }
 // installs (port, behavior) for the exceptions in `mask` on the kernel thread whose thread_ro is tro
 static int swap_ports(uint64_t tro, uint32_t mask, mach_port_t port, uint32_t behavior) {
-    dmutex m; uint64_t D_tro = k64(g_D + O->i_th_tro); if (dm_read(&m)) return -1;
+    L(@"[INJ] swap enter tro=0x%llx mask=0x%x port=0x%x behavior=0x%x", tro, mask, port, behavior);
+    dmutex m; uint64_t D_tro = k64(g_D + O->i_th_tro); if (dm_read(&m)) { L(@"[INJ] swap: dm_read failed"); return -1; }
+    L(@"[INJ] swap: D_tro=0x%llx mutex lo=0x%x tsid=0x%x", D_tro, m.lo, m.tsid);
     CHECK(m.lo == 0 && m.tsid == 0, "dummy mutex busy (%x %x)", m.lo, m.tsid);
     // While the dummy's mutex is held by the fake owner, anything that takes this task's lock and then a thread's
     // mutex (proc_pid_rusage from a system daemon: task_update_cpu_time_qos_stats) sleeps on it with the task lock
@@ -265,11 +267,14 @@ static int swap_ports(uint64_t tro, uint32_t mask, mach_port_t port, uint32_t be
     static swap_arg a; a = (swap_arg){ port, mask, behavior, -1, 0 }; a.go = 0; pthread_t t; if (pthread_create(&t, NULL, swap_helper, &a)) return -1;
     uint64_t H = own_thread(t, NULL);        // (its kernel stack exists only while it sits in the call: read later)
     if (!H) { a.go = -1; L(@"[INJ] helper kernel thread not found"); return -1; }
+    L(@"[INJ] swap: helper H=0x%llx", H);
     if (dm_set(g_Octid, 0)) { a.go = -1; return -1; }
+    L(@"[INJ] swap: dummy mutex faked to owner 0x%x", g_Octid);
     a.go = 1; double t0 = CFAbsoluteTimeGetCurrent(); int blocked = 0;
     while (CFAbsoluteTimeGetCurrent() - t0 < 8 && !a.done) { if (dm_read(&m)) break; if (m.lo == (g_Octid | 0x40000000u) && m.tsid) { blocked = 1; break; } usleep(50000); }
     if (!blocked) {     // undo the fake lock if the helper is not waiting on it
         L(@"[INJ] helper did not block (done %d kr 0x%x state %x)", a.done, a.kr, m.lo); if (a.done && m.lo == g_Octid) dm_set(0, 0); return -1; }
+    L(@"[INJ] swap: helper blocked tsid=0x%x", m.tsid);
     // from here on the helper sleeps on the fake lock: whatever happens, the release below must run
     uint32_t tsid = m.tsid; uint64_t ks = k64(H + O->i_th_kstack), slot = 0; static uint8_t pg[0x4000]; int e = 0;
     if (!kp_ok(ks)) { L(@"[INJ] helper kernel stack not found (0x%llx 0x%llx)", H, ks); e = -1; }
@@ -290,17 +295,23 @@ static int swap_ports(uint64_t tro, uint32_t mask, mach_port_t port, uint32_t be
             L(@"[INJ] stack +0x%x:%@", o, m2); }
         L(@"[INJ] (D_tro 0x%llx D 0x%llx H 0x%llx mask 0x%x kstack 0x%llx, read down to +0x%x)", D_tro, g_D, H, mask, ks, lowest); }
     if (!e && !slot) { L(@"[INJ] saved thread_ro not found on the helper's kernel stack"); e = -1; }
+    if (!e) L(@"[INJ] swap: saved thread_ro slot=0x%llx", slot);
     if (!e) e = kw("stack thread_ro", slot, tro);
+    L(@"[INJ] swap: stack write %s", e ? "failed" : "done");
     // release: owner 0 + NEEDS_WAKEUP, then a real lock/unlock by this thread (the registered inheritor) wakes the helper
     if (dm_set(0x40000000u, tsid)) { L(@"[INJ] could not release the dummy mutex - helper stays blocked"); return -1; }
+    L(@"[INJ] swap: releasing via thread_set_exception_ports");
     kern_return_t k = thread_set_exception_ports(g_dport, 0, port, behavior, ARM_THREAD_STATE64);
+    L(@"[INJ] swap: release call returned %d", (int)k);
     for (int i = 0; i < 100 && !a.done; i++) usleep(50000);
+    L(@"[INJ] swap: helper done=%d kr=0x%x", a.done, a.kr);
     CHECK(k == KERN_SUCCESS && a.done && a.kr == KERN_SUCCESS, "swap call results %d / done %d kr 0x%x", k, a.done, a.kr);
     if (dm_read(&m) || m.lo || m.tsid) L(@"[INJ] warning: dummy mutex left as %x / %x", m.lo, m.tsid);
     if (e) return -1;
     uint64_t act = k64(tro + O->i_tro_actions); CHECK(kp_ok(act), "no exception actions on the target (0x%llx)", act);
     for (int i = 1; i < 14; i++) if (mask & (1u << i)) { uint8_t ent[0x18]; if (kr(act + 32ull * i, ent, 0x18)) return -1;
         CHECK(*(uint64_t *)ent && *(uint32_t *)(ent + 12) == behavior, "action %d not installed", i); }
+    L(@"[INJ] swap done tro=0x%llx mask=0x%x", tro, mask);
     return 0;
 }
 
